@@ -34,6 +34,7 @@ func TestInterruptINBufferReuseAndLegacyAndEP0Ownership(t *testing.T) {
 			t.Fatal("buffer report does not alias supplied scratch prefix")
 		}
 		want[7] = seq
+		binary.LittleEndian.PutUint32(want[12:16], uint32(seq))
 		copy(want[28:32], got[28:32]) // timestamp is sampled from the live clock
 		if !bytes.Equal(got, want) {
 			t.Fatalf("buffer report = % x, want % x", got, want)
@@ -61,8 +62,8 @@ func TestInterruptINBufferReuseAndLegacyAndEP0Ownership(t *testing.T) {
 		0x2e, 0xfb, 0x45, 0x23, 0xff, 0xff, 0x34, 0x12,
 		0xd7, 0xf6, 0x00, 0xe0, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x23, 0x51, 0x34, 0x80, 0x80, 0x27,
-		0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x10, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00,
+		0x43, 0x00, 0x09, 0x09, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x10, 0x00, 0x00, 0x00, 0x5a, 0x08, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	}
 	d.UpdateInputState(active)
@@ -113,12 +114,20 @@ func TestInterruptINBufferReuseAndLegacyAndEP0Ownership(t *testing.T) {
 	if got := buffered.HandleInterruptIN(cancelCtx, 4, scratch); got != nil {
 		t.Fatalf("cancelled IN returned %d bytes, want nil", len(got))
 	}
-	d.UpdateInputState(NewInputState())
+	deadlineLatest := &InputState{LX: 7, L2: 0x66, R2: 0x77, Buttons: ButtonCross}
+	d.UpdateInputState(deadlineLatest)
+	<-d.inputCh // Leave only the expired deadline ready so the cached-state path is exercised.
 	deadlineCtx, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
 	deadlineReport := buffered.HandleInterruptIN(deadlineCtx, 4, scratch)
 	cancelDeadline()
-	if len(deadlineReport) != InputReportSize || deadlineReport[7] != 9 {
-		t.Fatalf("deadline IN length/sequence = %d/%d, want %d/9", len(deadlineReport), deadlineReport[7], InputReportSize)
+	if len(deadlineReport) != InputReportSize || deadlineReport[7] != 9 || binary.LittleEndian.Uint32(deadlineReport[12:16]) != 9 {
+		t.Fatalf("deadline IN length/sequences = %d/%d/%d, want %d/9/9", len(deadlineReport), deadlineReport[7], binary.LittleEndian.Uint32(deadlineReport[12:16]), InputReportSize)
+	}
+	if deadlineReport[1] != uint8(int16(deadlineLatest.LX)+128) || deadlineReport[5] != deadlineLatest.L2 || deadlineReport[6] != deadlineLatest.R2 || deadlineReport[8]&0xf0 != byte(ButtonCross) {
+		t.Fatalf("deadline IN did not encode latest state: LX/L2/R2/buttons = %d/%02x/%02x/%02x", deadlineReport[1], deadlineReport[5], deadlineReport[6], deadlineReport[8])
+	}
+	if deadlineReport[42] != TriggerStatusNeutral || deadlineReport[43] != TriggerStatusNeutral || deadlineReport[54] != ConnectStateUSB {
+		t.Fatalf("deadline trigger/USB status bytes = %02x/%02x/%02x, want %02x/%02x/%02x", deadlineReport[42], deadlineReport[43], deadlineReport[54], TriggerStatusNeutral, TriggerStatusNeutral, ConnectStateUSB)
 	}
 	if got := buffered.HandleInterruptIN(context.Background(), 3, scratch); got != nil {
 		t.Fatalf("unknown endpoint returned % x, want nil", got)
@@ -221,13 +230,17 @@ func neutralInputGolden(seq byte) []byte {
 	want[0] = ReportIDInput
 	want[1], want[2], want[3], want[4] = 128, 128, 128, 128
 	want[7] = seq
+	binary.LittleEndian.PutUint32(want[12:16], uint32(seq))
 	want[8] = DPadUSBNeutral
 	binary.LittleEndian.PutUint16(want[22:24], uint16(accelX))
 	binary.LittleEndian.PutUint16(want[24:26], uint16(accelY))
 	binary.LittleEndian.PutUint16(want[26:28], uint16(accelZ))
 	want[33] = TouchInactiveMask
 	want[37] = TouchInactiveMask
+	want[42] = TriggerStatusNeutral
+	want[43] = TriggerStatusNeutral
 	want[49] = 0x10
 	want[53] = 0x5a
+	want[54] = ConnectStateUSB
 	return want
 }

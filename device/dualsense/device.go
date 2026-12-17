@@ -31,8 +31,9 @@ type DualSense struct {
 
 	subcommand [2]byte
 
-	seqCounter    uint8
-	timestampBase time.Time
+	seqCounter     uint8
+	packetSequence uint32
+	timestampBase  time.Time
 
 	mtx sync.Mutex
 }
@@ -485,9 +486,12 @@ func (d *DualSense) writeUSBInputReport(dst []byte, s *InputState, m *MetaState)
 
 	d.mtx.Lock()
 	d.seqCounter++
+	d.packetSequence++
 	seq := d.seqCounter
+	packetSeq := d.packetSequence
 	d.mtx.Unlock()
 	b[7] = seq
+	binary.LittleEndian.PutUint32(b[12:16], packetSeq)
 
 	usbDPad := uint8(DPadUSBNeutral)
 	switch {
@@ -537,6 +541,9 @@ func (d *DualSense) writeUSBInputReport(dst []byte, s *InputState, m *MetaState)
 	b[37] = touch2
 	encodeTouchCoords(b[38:41], s.Touch2X, s.Touch2Y)
 
+	b[42] = TriggerStatusNeutral
+	b[43] = TriggerStatusNeutral
 	b[49] = 0x10
 	b[53] = m.BatteryStatus
+	b[54] = ConnectStateUSB
 }
