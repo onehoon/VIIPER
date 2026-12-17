@@ -666,58 +666,240 @@ func (d *overlappingBufferedINDevice) GetDeviceSpecificArgs() map[string]any { r
 func TestOverlappingBufferedINRequestsUseIndependentWorkerAndFallbackScratch(t *testing.T) {
 	dev := newOverlappingBufferedINDevice()
 	_, conn := startAsyncINTestSession(t, dev, 3063)
-	for _, seq := range []uint32{131, 132} {
-		cmd := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: seq, Dir: usbip.DirIn, Ep: 1}, TransferBufferLen: 64}
-		if err := cmd.Write(conn); err != nil {
-			t.Fatalf("submit buffered IN sequence %d: %v", seq, err)
-		}
+	first := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 131, Dir: usbip.DirIn, Ep: 1}, TransferBufferLen: 64}
+	if err := first.Write(conn); err != nil {
+		t.Fatalf("submit buffered IN sequence 131: %v", err)
 	}
-	var first, second []byte
-	for i := 0; i < 2; i++ {
-		select {
-		case report := <-dev.entered:
-			if i == 0 {
-				first = report
-			} else {
-				second = report
-			}
-		case <-time.After(time.Second):
-			t.Fatal("overlapping optional IN method calls did not both start")
-		}
+	var firstScratch []byte
+	select {
+	case firstScratch = <-dev.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first buffered IN request did not enter the device")
 	}
-	if len(first) < 64 || len(second) < 64 || &first[0] == &second[0] {
-		t.Fatal("overlapping worker and fallback calls did not receive independent 64-byte scratch buffers")
+
+	second := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 132, Dir: usbip.DirIn, Ep: 1}, TransferBufferLen: 64}
+	if err := second.Write(conn); err != nil {
+		t.Fatalf("submit buffered IN sequence 132: %v", err)
+	}
+	assertNoAsyncINResponse(t, conn)
+	// The reader processed both requests before the held first report is released.
+	noopUnlink := usbip.CmdUnlink{Basic: usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 133, Dir: usbip.DirIn, Ep: 1}, UnlinkSeqnum: 999}
+	if err := noopUnlink.Write(conn); err != nil {
+		t.Fatalf("write no-op UNLINK: %v", err)
+	}
+	var unlinkResponse [48]byte
+	if _, err := io.ReadFull(conn, unlinkResponse[:]); err != nil {
+		t.Fatalf("read no-op RET_UNLINK: %v", err)
+	}
+	if got := binary.BigEndian.Uint32(unlinkResponse[:4]); got != usbip.RetUnlinkCode || binary.BigEndian.Uint32(unlinkResponse[4:8]) != 133 {
+		t.Fatalf("no-op unlink response command/sequence = %#x/%d, want RET_UNLINK/133", got, binary.BigEndian.Uint32(unlinkResponse[4:8]))
+	}
+	select {
+	case <-dev.entered:
+		t.Fatal("second ordered buffered request entered before the first was released")
+	default:
 	}
 	close(dev.release)
 	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	seenSeq := make(map[uint32]bool, 2)
-	seenMarkers := make(map[byte]bool, 2)
-	for range 2 {
-		var header [48]byte
-		if _, err := io.ReadFull(conn, header[:]); err != nil {
-			t.Fatalf("read buffered IN RET_SUBMIT: %v", err)
+	firstReport := readAsyncINResponse(t, conn, 131)
+	secondScratch := <-dev.entered
+	secondReport := readAsyncINResponse(t, conn, 132)
+	if len(firstScratch) < 64 || len(secondScratch) < 64 || &firstScratch[0] == &secondScratch[0] {
+		t.Fatal("overlapping worker and fallback calls did not receive independent 64-byte scratch buffers")
+	}
+	if len(firstReport) != 1 || firstReport[0] != 1 || len(secondReport) != 1 || secondReport[0] != 2 {
+		t.Fatalf("ordered buffered reports = %v then %v, want marker 1 then 2", firstReport, secondReport)
+	}
+}
+
+type immediateNilThenReportBufferedINDevice struct {
+	entered    chan int
+	mu         sync.Mutex
+	calls      int
+	descriptor rootusb.Descriptor
+}
+
+func newImmediateNilThenReportBufferedINDevice() *immediateNilThenReportBufferedINDevice {
+	return &immediateNilThenReportBufferedINDevice{
+		entered: make(chan int, 4),
+		descriptor: rootusb.Descriptor{
+			Device: rootusb.DeviceDescriptor{BNumConfigurations: 1, Speed: 3},
+			Interfaces: []rootusb.InterfaceConfig{{
+				Descriptor: rootusb.InterfaceDescriptor{BInterfaceNumber: 0, BNumEndpoints: 1},
+				Endpoints:  []rootusb.EndpointDescriptor{{BEndpointAddress: 0x81, BMAttributes: 0x03, BInterval: 1}},
+			}},
+		},
+	}
+}
+
+func (d *immediateNilThenReportBufferedINDevice) HandleTransfer(context.Context, uint32, uint32, []byte) []byte {
+	return nil
+}
+
+func (d *immediateNilThenReportBufferedINDevice) InterruptINWaitBudget(ep uint32) time.Duration {
+	if ep == 1 {
+		return time.Second
+	}
+	return 0
+}
+
+func (d *immediateNilThenReportBufferedINDevice) HandleInterruptIN(_ context.Context, ep uint32, dst []byte) []byte {
+	d.mu.Lock()
+	d.calls++
+	call := d.calls
+	d.mu.Unlock()
+	d.entered <- call
+	if ep != 1 || call == 1 {
+		return nil
+	}
+	dst[0] = 0x5a
+	return dst[:1]
+}
+
+func (d *immediateNilThenReportBufferedINDevice) GetDescriptor() *rootusb.Descriptor {
+	return &d.descriptor
+}
+
+func (d *immediateNilThenReportBufferedINDevice) GetDeviceSpecificArgs() map[string]any { return nil }
+
+func TestBufferedImmediateNilParksWithoutHoldingEndpointGate(t *testing.T) {
+	dev := newImmediateNilThenReportBufferedINDevice()
+	_, conn := startAsyncINTestSession(t, dev, 3066)
+	submit := func(seq uint32) {
+		t.Helper()
+		cmd := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: seq, Dir: usbip.DirIn, Ep: 1}, TransferBufferLen: 1}
+		if err := cmd.Write(conn); err != nil {
+			t.Fatalf("submit buffered IN sequence %d: %v", seq, err)
 		}
-		if got := binary.BigEndian.Uint32(header[0:4]); got != usbip.RetSubmitCode {
-			t.Fatalf("response command = %#x, want RET_SUBMIT", got)
+	}
+
+	submit(201)
+	select {
+	case call := <-dev.entered:
+		if call != 1 {
+			t.Fatalf("first buffered IN call number = %d, want 1", call)
 		}
-		seq := binary.BigEndian.Uint32(header[4:8])
-		if (seq != 131 && seq != 132) || seenSeq[seq] {
-			t.Fatalf("unexpected or duplicate response sequence %d", seq)
+	case <-time.After(time.Second):
+		t.Fatal("first buffered IN call did not enter")
+	}
+	select {
+	case call := <-dev.entered:
+		t.Fatalf("immediate-nil request spun into call %d while parked", call)
+	case <-time.After(50 * time.Millisecond):
+	}
+	assertNoAsyncINResponse(t, conn)
+
+	submit(202)
+	select {
+	case call := <-dev.entered:
+		if call != 2 {
+			t.Fatalf("second buffered IN call number = %d, want 2", call)
 		}
-		seenSeq[seq] = true
-		if got := binary.BigEndian.Uint32(header[24:28]); got != 1 {
-			t.Fatalf("response %d actual length = %d, want 1", seq, got)
+	case <-time.After(time.Second):
+		t.Fatal("second request could not enter while the first was parked after immediate nil")
+	}
+	if report := readAsyncINResponse(t, conn, 202); len(report) != 1 || report[0] != 0x5a {
+		t.Fatalf("second buffered IN report = % x, want 5a", report)
+	}
+	unlink := usbip.CmdUnlink{Basic: usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 203, Dir: usbip.DirIn, Ep: 1}, UnlinkSeqnum: 201}
+	if err := unlink.Write(conn); err != nil {
+		t.Fatalf("unlink parked buffered request: %v", err)
+	}
+	assertAsyncINUnlinkResponses(t, conn, 203)
+	assertNoAsyncINResponse(t, conn)
+}
+
+type independentBufferedEndpointsDevice struct {
+	firstEntered  chan struct{}
+	firstRelease  chan struct{}
+	secondEntered chan struct{}
+	descriptor    rootusb.Descriptor
+}
+
+func newIndependentBufferedEndpointsDevice() *independentBufferedEndpointsDevice {
+	return &independentBufferedEndpointsDevice{
+		firstEntered: make(chan struct{}, 1), firstRelease: make(chan struct{}), secondEntered: make(chan struct{}, 1),
+		descriptor: rootusb.Descriptor{
+			Device: rootusb.DeviceDescriptor{BNumConfigurations: 1, Speed: 3},
+			Interfaces: []rootusb.InterfaceConfig{{
+				Descriptor: rootusb.InterfaceDescriptor{BInterfaceNumber: 0, BNumEndpoints: 2},
+				Endpoints: []rootusb.EndpointDescriptor{
+					{BEndpointAddress: 0x81, BMAttributes: 0x03, BInterval: 1},
+					{BEndpointAddress: 0x82, BMAttributes: 0x03, BInterval: 1},
+				},
+			}},
+		},
+	}
+}
+
+func (d *independentBufferedEndpointsDevice) HandleTransfer(context.Context, uint32, uint32, []byte) []byte {
+	return nil
+}
+
+func (d *independentBufferedEndpointsDevice) InterruptINWaitBudget(ep uint32) time.Duration {
+	if ep == 1 || ep == 2 {
+		return time.Second
+	}
+	return 0
+}
+
+func (d *independentBufferedEndpointsDevice) HandleInterruptIN(ctx context.Context, ep uint32, dst []byte) []byte {
+	switch ep {
+	case 1:
+		d.firstEntered <- struct{}{}
+		select {
+		case <-d.firstRelease:
+			dst[0] = 1
+			return dst[:1]
+		case <-ctx.Done():
+			return nil
 		}
-		var payload [1]byte
-		if _, err := io.ReadFull(conn, payload[:]); err != nil {
-			t.Fatalf("read response %d payload: %v", seq, err)
+	case 2:
+		d.secondEntered <- struct{}{}
+		dst[0] = 2
+		return dst[:1]
+	default:
+		return nil
+	}
+}
+
+func (d *independentBufferedEndpointsDevice) GetDescriptor() *rootusb.Descriptor {
+	return &d.descriptor
+}
+
+func (d *independentBufferedEndpointsDevice) GetDeviceSpecificArgs() map[string]any { return nil }
+
+func TestBufferedINEndpointGatesRemainIndependent(t *testing.T) {
+	dev := newIndependentBufferedEndpointsDevice()
+	_, conn := startAsyncINTestSession(t, dev, 3067)
+	submit := func(seq, ep uint32) {
+		t.Helper()
+		cmd := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: seq, Dir: usbip.DirIn, Ep: ep}, TransferBufferLen: 1}
+		if err := cmd.Write(conn); err != nil {
+			t.Fatalf("submit endpoint %d IN sequence %d: %v", ep, seq, err)
 		}
-		if payload[0] == 0 || seenMarkers[payload[0]] {
-			t.Fatalf("response %d marker = %d, want unique nonzero marker", seq, payload[0])
-		}
-		seenMarkers[payload[0]] = true
+	}
+
+	submit(211, 1)
+	select {
+	case <-dev.firstEntered:
+	case <-time.After(time.Second):
+		t.Fatal("first endpoint did not enter its handler")
+	}
+	submit(212, 2)
+	select {
+	case <-dev.secondEntered:
+	case <-time.After(time.Second):
+		t.Fatal("second endpoint was serialized behind the first endpoint gate")
+	}
+	if report := readAsyncINResponse(t, conn, 212); len(report) != 1 || report[0] != 2 {
+		t.Fatalf("second endpoint report = % x, want 02", report)
+	}
+	close(dev.firstRelease)
+	if report := readAsyncINResponse(t, conn, 211); len(report) != 1 || report[0] != 1 {
+		t.Fatalf("first endpoint report = % x, want 01", report)
 	}
 }
 
@@ -987,9 +1169,6 @@ type observedXbox360INDevice struct {
 	waitBudget time.Duration
 	timeouts   chan struct{}
 	entered    chan struct{}
-	overlap    chan struct{}
-	mu         sync.Mutex
-	inFlight   int
 }
 
 func (d *observedXbox360INDevice) InterruptINWaitBudget(ep uint32) time.Duration {
@@ -1000,25 +1179,9 @@ func (d *observedXbox360INDevice) InterruptINWaitBudget(ep uint32) time.Duration
 }
 
 func (d *observedXbox360INDevice) HandleInterruptIN(ctx context.Context, ep uint32, dst []byte) []byte {
-	d.mu.Lock()
-	d.inFlight++
-	overlapping := d.inFlight > 1
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		d.inFlight--
-		d.mu.Unlock()
-	}()
-
 	select {
 	case d.entered <- struct{}{}:
 	default:
-	}
-	if overlapping {
-		select {
-		case d.overlap <- struct{}{}:
-		default:
-		}
 	}
 
 	report := d.Xbox360.HandleInterruptIN(ctx, ep, dst)
@@ -1031,6 +1194,270 @@ func (d *observedXbox360INDevice) HandleInterruptIN(ctx context.Context, ep uint
 	return report
 }
 
+type gatedXbox360INDevice struct {
+	*xbox360.Xbox360
+	entered chan struct{}
+	claimed chan []byte
+	mu      sync.Mutex
+	release chan struct{}
+}
+
+func (d *gatedXbox360INDevice) holdNextReport(release chan struct{}) {
+	d.mu.Lock()
+	d.release = release
+	d.mu.Unlock()
+}
+
+func (d *gatedXbox360INDevice) InterruptINWaitBudget(ep uint32) time.Duration {
+	if ep == 1 {
+		return time.Second
+	}
+	return 0
+}
+
+func (d *gatedXbox360INDevice) HandleInterruptIN(ctx context.Context, ep uint32, dst []byte) []byte {
+	if ep == 1 {
+		d.entered <- struct{}{}
+	}
+	report := d.Xbox360.HandleInterruptIN(ctx, ep, dst)
+	if ep == 1 && report != nil {
+		d.mu.Lock()
+		release := d.release
+		d.release = nil
+		d.mu.Unlock()
+		if release != nil {
+			d.claimed <- append([]byte(nil), report...)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}
+	return report
+}
+
+func TestXbox360OverlappingINReportsPreserveFreshInputOrder(t *testing.T) {
+	xbox, err := xbox360.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := &gatedXbox360INDevice{
+		Xbox360: xbox, entered: make(chan struct{}, 3), claimed: make(chan []byte, 1),
+	}
+	_, conn := startAsyncINTestSession(t, dev, 3065)
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.SetReadDeadline(time.Time{})
+
+	submit := func(seq uint32) {
+		t.Helper()
+		cmd := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: seq, Dir: usbip.DirIn, Ep: 1}, TransferBufferLen: 20}
+		if err := cmd.Write(conn); err != nil {
+			t.Fatalf("submit Xbox360 IN sequence %d: %v", seq, err)
+		}
+	}
+
+	submit(60)
+	neutral := readAsyncINResponse(t, conn, 60)
+	if len(neutral) != 20 || neutral[3]&0x10 != 0 {
+		t.Fatalf("initial Xbox360 report = % x, want neutral", neutral)
+	}
+	select {
+	case <-dev.entered:
+	default:
+		t.Fatal("initial Xbox360 request did not enter the device")
+	}
+	firstRelease := make(chan struct{})
+	dev.holdNextReport(firstRelease)
+	submit(61)
+	select {
+	case <-dev.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first Xbox360 request did not enter the device")
+	}
+	xbox.UpdateInputState(xbox360.InputState{Buttons: xbox360.ButtonA})
+	var firstGenerated []byte
+	select {
+	case firstGenerated = <-dev.claimed:
+	case <-time.After(time.Second):
+		t.Fatal("first fresh Xbox360 report was not generated")
+	}
+	if firstGenerated[3]&0x10 == 0 {
+		t.Fatalf("first generated Xbox360 report = % x, want A pressed", firstGenerated)
+	}
+
+	submit(62)
+	assertNoAsyncINResponse(t, conn)
+	noopUnlink := usbip.CmdUnlink{Basic: usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 63, Dir: usbip.DirIn, Ep: 1}, UnlinkSeqnum: 999}
+	if err := noopUnlink.Write(conn); err != nil {
+		t.Fatalf("write no-op UNLINK: %v", err)
+	}
+	var unlinkResponse [48]byte
+	if _, err := io.ReadFull(conn, unlinkResponse[:]); err != nil {
+		t.Fatalf("read no-op RET_UNLINK: %v", err)
+	}
+	if got := binary.BigEndian.Uint32(unlinkResponse[:4]); got != usbip.RetUnlinkCode || binary.BigEndian.Uint32(unlinkResponse[4:8]) != 63 {
+		t.Fatalf("no-op unlink response command/sequence = %#x/%d, want RET_UNLINK/63", got, binary.BigEndian.Uint32(unlinkResponse[4:8]))
+	}
+	select {
+	case <-dev.entered:
+		t.Fatal("second ordered Xbox360 handler entered before the first report was written")
+	default:
+	}
+
+	xbox.UpdateInputState(xbox360.InputState{})
+	close(firstRelease)
+	pressed := readAsyncINResponse(t, conn, 61)
+	released := readAsyncINResponse(t, conn, 62)
+	if len(pressed) != 20 || pressed[3]&0x10 == 0 {
+		t.Fatalf("first Xbox360 wire report = % x, want A pressed", pressed)
+	}
+	if len(released) != 20 || released[3]&0x10 != 0 {
+		t.Fatalf("second Xbox360 wire report = % x, want A released", released)
+	}
+}
+
+type gatedDualSenseEdgeINReport struct {
+	data   []byte
+	ctxErr error
+}
+
+type gatedDualSenseEdgeINDevice struct {
+	*dualsense.DualSense
+	entered chan struct{}
+	claimed chan gatedDualSenseEdgeINReport
+	mu      sync.Mutex
+	release chan struct{}
+}
+
+func (d *gatedDualSenseEdgeINDevice) holdNextReport(release chan struct{}) {
+	d.mu.Lock()
+	d.release = release
+	d.mu.Unlock()
+}
+
+func (d *gatedDualSenseEdgeINDevice) HandleInterruptIN(ctx context.Context, ep uint32, dst []byte) []byte {
+	if ep == 4 {
+		select {
+		case d.entered <- struct{}{}:
+		default:
+		}
+	}
+	report := d.DualSense.HandleInterruptIN(ctx, ep, dst)
+	if ep == 4 && report != nil {
+		d.mu.Lock()
+		release := d.release
+		d.release = nil
+		d.mu.Unlock()
+		if release != nil {
+			d.claimed <- gatedDualSenseEdgeINReport{data: append([]byte(nil), report...), ctxErr: ctx.Err()}
+			<-release
+		}
+	}
+	return report
+}
+
+func TestDualSenseEdgeINReportOrderAcrossDeadlineAndSequenceWrap(t *testing.T) {
+	edge, err := dualsense.NewEdge(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := &gatedDualSenseEdgeINDevice{
+		DualSense: edge, entered: make(chan struct{}, 4), claimed: make(chan gatedDualSenseEdgeINReport, 1),
+	}
+	_, conn := startAsyncINTestSession(t, dev, 3068)
+	submit := func(seq uint32) {
+		t.Helper()
+		cmd := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: seq, Dir: usbip.DirIn, Ep: 4}, TransferBufferLen: 64}
+		if err := cmd.Write(conn); err != nil {
+			t.Fatalf("submit DualSense Edge IN sequence %d: %v", seq, err)
+		}
+	}
+
+	submit(70)
+	initial := readAsyncINResponse(t, conn, 70)
+	if len(initial) != 64 {
+		t.Fatalf("initial DualSense Edge report length = %d, want 64", len(initial))
+	}
+	if initial[7] != 1 {
+		t.Fatalf("initial DualSense Edge report sequence = %d, want 1", initial[7])
+	}
+	select {
+	case <-dev.entered:
+	default:
+		t.Fatal("initial DualSense Edge request did not enter the device")
+	}
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	dev.holdNextReport(release)
+	submit(71)
+	select {
+	case <-dev.entered:
+	case <-time.After(time.Second):
+		t.Fatal("deadline-generated DualSense Edge request did not enter the device")
+	}
+	var firstGenerated gatedDualSenseEdgeINReport
+	select {
+	case firstGenerated = <-dev.claimed:
+	case <-time.After(time.Second):
+		t.Fatal("deadline-generated DualSense Edge report was not claimed")
+	}
+	if !errors.Is(firstGenerated.ctxErr, context.DeadlineExceeded) || len(firstGenerated.data) != 64 {
+		t.Fatalf("first overlapping DualSense Edge report ctx/length = %v/%d, want deadline/64", firstGenerated.ctxErr, len(firstGenerated.data))
+	}
+	if firstGenerated.data[7] != 2 {
+		t.Fatalf("first overlapping DualSense Edge sequence = %d, want 2", firstGenerated.data[7])
+	}
+
+	submit(72)
+	assertNoAsyncINResponse(t, conn)
+	noopUnlink := usbip.CmdUnlink{Basic: usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 73, Dir: usbip.DirIn, Ep: 4}, UnlinkSeqnum: 999}
+	if err := noopUnlink.Write(conn); err != nil {
+		t.Fatalf("write no-op UNLINK: %v", err)
+	}
+	var unlinkResponse [48]byte
+	if _, err := io.ReadFull(conn, unlinkResponse[:]); err != nil {
+		t.Fatalf("read no-op RET_UNLINK: %v", err)
+	}
+	if got := binary.BigEndian.Uint32(unlinkResponse[:4]); got != usbip.RetUnlinkCode || binary.BigEndian.Uint32(unlinkResponse[4:8]) != 73 {
+		t.Fatalf("no-op unlink response command/sequence = %#x/%d, want RET_UNLINK/73", got, binary.BigEndian.Uint32(unlinkResponse[4:8]))
+	}
+	edge.UpdateInputState(&dualsense.InputState{GyroX: 0x1234})
+	releaseOnce.Do(func() { close(release) })
+
+	first := readAsyncINResponse(t, conn, 71)
+	second := readAsyncINResponse(t, conn, 72)
+	if len(first) != 64 {
+		t.Fatalf("first wire DualSense Edge report length = %d, want 64", len(first))
+	}
+	if first[7] != 2 {
+		t.Fatalf("first wire DualSense Edge sequence = %d, want 2", first[7])
+	}
+	if len(second) != 64 {
+		t.Fatalf("second wire DualSense Edge report length = %d, want 64", len(second))
+	}
+	if second[7] != 3 || binary.LittleEndian.Uint16(second[16:18]) != 0x1234 {
+		t.Fatalf("second wire DualSense Edge sequence/gyro = %d/%#x, want 3/0x1234", second[7], binary.LittleEndian.Uint16(second[16:18]))
+	}
+
+	wantSequence := second[7]
+	for i := range 254 {
+		seq := uint32(1000 + i)
+		submit(seq)
+		report := readAsyncINResponse(t, conn, seq)
+		wantSequence++
+		if len(report) != 64 {
+			t.Fatalf("deadline report %d length = %d, want 64", i, len(report))
+		}
+		if report[7] != wantSequence {
+			t.Fatalf("deadline report %d sequence = %d, want %d", i, report[7], wantSequence)
+		}
+	}
+}
+
 func TestXbox360NAKIdleWireBehavior(t *testing.T) {
 	xbox, err := xbox360.New(nil)
 	if err != nil {
@@ -1041,7 +1468,6 @@ func TestXbox360NAKIdleWireBehavior(t *testing.T) {
 		waitBudget: 4 * time.Millisecond,
 		timeouts:   make(chan struct{}, 128),
 		entered:    make(chan struct{}, 128),
-		overlap:    make(chan struct{}, 1),
 	}
 	_, conn := startAsyncINTestSession(t, dev, 3063)
 	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
@@ -1127,10 +1553,9 @@ func TestXbox360PendingFallbackINCanBeUnlinkedIndependently(t *testing.T) {
 	}
 	dev := &observedXbox360INDevice{
 		Xbox360:    xbox,
-		waitBudget: 250 * time.Millisecond,
+		waitBudget: time.Second,
 		timeouts:   make(chan struct{}, 16),
 		entered:    make(chan struct{}, 16),
-		overlap:    make(chan struct{}, 1),
 	}
 	_, conn := startAsyncINTestSession(t, dev, 3064)
 	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
@@ -1165,14 +1590,16 @@ func TestXbox360PendingFallbackINCanBeUnlinkedIndependently(t *testing.T) {
 		t.Fatal("persistent-worker Xbox360 request did not enter the device")
 	}
 	submit(53)
-	select {
-	case <-dev.overlap:
-	case <-time.After(time.Second):
-		t.Fatal("overlapping Xbox360 request did not enter the independent fallback")
-	}
-
 	unlink(54, 53)
-	unlink(55, 52)
+	xbox.UpdateInputState(xbox360.InputState{Buttons: xbox360.ButtonA})
+	if report := readAsyncINResponse(t, conn, 52); len(report) != 20 || report[3]&0x10 == 0 {
+		t.Fatalf("live Xbox360 request after fallback UNLINK = % x, want A pressed", report)
+	}
+	select {
+	case <-dev.entered:
+		t.Fatal("unlinked fallback entered HandleInterruptIN after the gate opened")
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 type observedSteamDeckINDevice struct {
@@ -1467,55 +1894,49 @@ func TestSteamDeckControllerUSBIPCompletionAndUnlinkOwnership(t *testing.T) {
 		assertFrame(t, deck, 1)
 	})
 
-	t.Run("overlapping IN requests use independent scratch and distinct slots", func(t *testing.T) {
+	t.Run("overlapping IN requests preserve report-to-wire order", func(t *testing.T) {
 		deck := newDeck(t)
 		deck.UpdateInputState(&steamdeck.InputState{A: true, Pitch: 2345})
 		dev := &gatedSteamDeckINDevice{
 			SteamDeck: deck, entered: make(chan context.Context, 2), scratch: make(chan []byte, 2),
+			claimed: make(chan struct{}, 2), afterClaim: make(chan struct{}),
 		}
 		_, conn := startAsyncINTestSession(t, dev, 3084)
-		for _, seq := range []uint32{131, 132} {
-			writeSubmit(t, conn, seq)
+		writeSubmit(t, conn, 131)
+		assertNoPerAttemptDeadline(t, waitContext(t, dev.entered))
+		select {
+		case <-dev.claimed:
+		case <-time.After(time.Second):
+			t.Fatal("first Steam Deck report was not generated")
 		}
-		for range 2 {
-			assertNoPerAttemptDeadline(t, waitContext(t, dev.entered))
+		firstScratch := <-dev.scratch
+		assertFrame(t, deck, 1)
+
+		writeSubmit(t, conn, 132)
+		assertNoAsyncINResponse(t, conn)
+		if got := writeUnlink(t, conn, 133, 999); got != 0 {
+			t.Fatalf("no-op UNLINK status = %d, want 0", got)
 		}
-		firstScratch, secondScratch := <-dev.scratch, <-dev.scratch
+		select {
+		case <-dev.entered:
+			t.Fatal("second ordered Steam Deck handler entered before the first report was written")
+		default:
+		}
+
+		close(dev.afterClaim)
+		first := readAsyncINResponse(t, conn, 131)
+		second := readAsyncINResponse(t, conn, 132)
+		secondScratch := <-dev.scratch
 		if len(firstScratch) < steamdeck.InputReportLen || len(secondScratch) < steamdeck.InputReportLen || &firstScratch[0] == &secondScratch[0] {
 			t.Fatal("overlapping Steam Deck IN requests did not receive independent 64-byte scratch buffers")
 		}
-
-		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			t.Fatal(err)
+		if len(first) != steamdeck.InputReportLen || binary.LittleEndian.Uint32(first[4:8]) != 1 {
+			t.Fatalf("first wire report length/frame = %d/%d, want %d/1", len(first), binary.LittleEndian.Uint32(first[4:8]), steamdeck.InputReportLen)
 		}
-		defer conn.SetReadDeadline(time.Time{})
-		seenSeq := make(map[uint32]bool, 2)
-		seenFrame := make(map[uint32]bool, 2)
-		for range 2 {
-			var header [48]byte
-			if _, err := io.ReadFull(conn, header[:]); err != nil {
-				t.Fatalf("read overlapping Steam Deck RET_SUBMIT: %v", err)
-			}
-			if got := binary.BigEndian.Uint32(header[:4]); got != usbip.RetSubmitCode {
-				t.Fatalf("overlapping response command = %#x, want RET_SUBMIT", got)
-			}
-			seq := binary.BigEndian.Uint32(header[4:8])
-			if (seq != 131 && seq != 132) || seenSeq[seq] {
-				t.Fatalf("overlapping RET_SUBMIT sequence = %d, duplicate or unexpected", seq)
-			}
-			seenSeq[seq] = true
-			if got := binary.BigEndian.Uint32(header[24:28]); got != steamdeck.InputReportLen {
-				t.Fatalf("sequence %d payload length = %d, want %d", seq, got, steamdeck.InputReportLen)
-			}
-			payload := make([]byte, steamdeck.InputReportLen)
-			if _, err := io.ReadFull(conn, payload); err != nil {
-				t.Fatalf("read sequence %d payload: %v", seq, err)
-			}
-			frame := binary.LittleEndian.Uint32(payload[4:8])
-			if (frame != 1 && frame != 2) || seenFrame[frame] {
-				t.Fatalf("sequence %d Frame = %d, duplicate or unexpected", seq, frame)
-			}
-			seenFrame[frame] = true
+		if len(second) != steamdeck.InputReportLen || binary.LittleEndian.Uint32(second[4:8]) != 2 {
+			t.Fatalf("second wire report length/frame = %d/%d, want %d/2", len(second), binary.LittleEndian.Uint32(second[4:8]), steamdeck.InputReportLen)
+		}
+		for seq, payload := range map[uint32][]byte{131: first, 132: second} {
 			if payload[8]&0x80 == 0 || int16(binary.LittleEndian.Uint16(payload[30:32])) != 2345 {
 				t.Fatalf("sequence %d payload was corrupted or stale: buttons=%#x pitch=%d", seq, payload[8], int16(binary.LittleEndian.Uint16(payload[30:32])))
 			}
@@ -1528,6 +1949,16 @@ func TestSteamDeckControllerUSBIPCompletionAndUnlinkOwnership(t *testing.T) {
 		server, conn := startAsyncINTestSession(t, dev, 3085)
 		writeSubmit(t, conn, 141)
 		assertNoPerAttemptDeadline(t, waitContext(t, dev.entered))
+		writeSubmit(t, conn, 142)
+		assertNoAsyncINResponse(t, conn)
+		if got := writeUnlink(t, conn, 143, 999); got != 0 {
+			t.Fatalf("no-op UNLINK status = %d, want 0", got)
+		}
+		select {
+		case <-dev.entered:
+			t.Fatal("fallback Steam Deck handler entered while the first report was gated")
+		default:
+		}
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -1537,7 +1968,7 @@ func TestSteamDeckControllerUSBIPCompletionAndUnlinkOwnership(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(time.Second):
-			t.Fatal("client EOF did not cancel and join the pending device-clock request")
+			t.Fatal("client EOF did not cancel and join the active and waiting Steam Deck IN requests")
 		}
 		assertFrame(t, deck, 0)
 	})
@@ -1778,7 +2209,7 @@ func TestManagedDrainCancelsPendingSteamDeckINWithoutLateCompletion(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev := &observedSteamDeckINDevice{SteamDeck: deck, entered: make(chan struct{}, 4)}
+	dev := &gatedSteamDeckINDevice{SteamDeck: deck, entered: make(chan context.Context, 1), beforeReturn: make(chan struct{})}
 	server, conn := startAsyncINTestSession(t, dev, 3055)
 
 	first := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 41, Dir: usbip.DirIn, Ep: 3}, TransferBufferLen: steamdeck.InputReportLen}
@@ -1786,20 +2217,29 @@ func TestManagedDrainCancelsPendingSteamDeckINWithoutLateCompletion(t *testing.T
 		t.Fatal(err)
 	}
 	select {
-	case <-dev.entered:
+	case activeCtx := <-dev.entered:
+		if _, ok := activeCtx.Deadline(); ok {
+			t.Fatal("Steam Deck EP3 received a per-attempt deadline")
+		}
 	case <-time.After(time.Second):
-		t.Fatal("initial Steam Deck IN did not reach device")
+		t.Fatal("active Steam Deck IN did not enter the device")
 	}
-	readAsyncINResponse(t, conn, 41)
 
 	second := usbip.CmdSubmit{Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 42, Dir: usbip.DirIn, Ep: 3}, TransferBufferLen: steamdeck.InputReportLen}
 	if err := second.Write(conn); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-dev.entered:
-	case <-time.After(time.Second):
-		t.Fatal("pending Steam Deck IN did not reach device")
+	assertNoAsyncINResponse(t, conn)
+	noopUnlink := usbip.CmdUnlink{Basic: usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 43, Dir: usbip.DirIn, Ep: 3}, UnlinkSeqnum: 999}
+	if err := noopUnlink.Write(conn); err != nil {
+		t.Fatalf("write no-op UNLINK: %v", err)
+	}
+	var unlinkResponse [48]byte
+	if _, err := io.ReadFull(conn, unlinkResponse[:]); err != nil {
+		t.Fatalf("read no-op RET_UNLINK: %v", err)
+	}
+	if got := binary.BigEndian.Uint32(unlinkResponse[:4]); got != usbip.RetUnlinkCode || binary.BigEndian.Uint32(unlinkResponse[4:8]) != 43 {
+		t.Fatalf("no-op unlink response command/sequence = %#x/%d, want RET_UNLINK/43", got, binary.BigEndian.Uint32(unlinkResponse[4:8]))
 	}
 
 	drain := server.BeginDeviceDrain(dev)
@@ -1808,7 +2248,14 @@ func TestManagedDrainCancelsPendingSteamDeckINWithoutLateCompletion(t *testing.T
 	select {
 	case <-drainDone:
 	case <-time.After(time.Second):
-		t.Fatal("managed drain did not cancel and join pending Steam Deck IN")
+		t.Fatal("managed drain did not cancel and join active and waiting Steam Deck IN requests")
+	}
+	frame, handled := deck.HandleControl(0xa1, 0x01, 0x0100, 0, steamdeck.InputReportLen, nil)
+	if !handled || len(frame) != steamdeck.InputReportLen {
+		t.Fatalf("Steam Deck GET_REPORT handled/length after canceled IN = %t/%d, want true/%d", handled, len(frame), steamdeck.InputReportLen)
+	}
+	if got := binary.LittleEndian.Uint32(frame[4:8]); got != 0 {
+		t.Fatalf("Steam Deck Frame after canceled IN = %d, want 0", got)
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
 		t.Fatal(err)
