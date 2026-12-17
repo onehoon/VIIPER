@@ -14,7 +14,7 @@ func TestINEndpointWorkerReusesReceiverAndCancelsActiveJob(t *testing.T) {
 	entered := make(chan uint32, 2)
 	exited := make(chan uint32, 2)
 	buffers := make(chan []byte, 2)
-	run := func(job inJob, report []byte) {
+	run := func(job inJob, report []byte, _ *sync.Mutex) {
 		buffers <- report
 		entered <- job.seq
 		<-job.ctx.Done()
@@ -60,7 +60,7 @@ func TestINEndpointWorkerFallsBackWhileBusy(t *testing.T) {
 	entered := make(chan uint32, 2)
 	exited := make(chan uint32, 2)
 	buffers := make(chan []byte, 2)
-	run := func(job inJob, report []byte) {
+	run := func(job inJob, report []byte, _ *sync.Mutex) {
 		buffers <- report
 		entered <- job.seq
 		<-job.ctx.Done()
@@ -93,7 +93,7 @@ func TestINEndpointWorkerFallsBackWhileBusy(t *testing.T) {
 	go func() {
 		defer fallbackWG.Done()
 		var report [64]byte
-		run(second, report[:])
+		run(second, report[:], &worker.replyMu)
 	}()
 	waitINJob(t, entered, second.seq)
 	fallbackBuffer := <-buffers

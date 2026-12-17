@@ -928,10 +928,11 @@ type inJob struct {
 }
 
 type inEndpointWorker struct {
-	jobs chan inJob
+	jobs    chan inJob
+	replyMu sync.Mutex
 }
 
-func startINEndpointWorker(streamDone <-chan struct{}, wg *sync.WaitGroup, run func(inJob, []byte)) *inEndpointWorker {
+func startINEndpointWorker(streamDone <-chan struct{}, wg *sync.WaitGroup, run func(inJob, []byte, *sync.Mutex)) *inEndpointWorker {
 	worker := &inEndpointWorker{jobs: make(chan inJob)}
 	wg.Add(1)
 	go func() {
@@ -940,7 +941,7 @@ func startINEndpointWorker(streamDone <-chan struct{}, wg *sync.WaitGroup, run f
 		for {
 			select {
 			case job := <-worker.jobs:
-				run(job, report[:])
+				run(job, report[:], &worker.replyMu)
 			case <-streamDone:
 				return
 			}
@@ -1053,10 +1054,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 	endpoints := map[uint32]*inEndpointWorker{}
 	bufferDev, supportsBuffer := dev.(usb.InterruptInBufferDevice)
 
-	runIN := func(job inJob, scratch []byte) {
+	runIN := func(job inJob, scratch []byte, replyMu *sync.Mutex) {
 		defer job.cancel()
 		var respData []byte
 		for {
+			if supportsBuffer {
+				replyMu.Lock()
+				if job.ctx.Err() != nil {
+					replyMu.Unlock()
+					return
+				}
+			}
+
 			attemptCtx, attemptCancel := job.ctx, context.CancelFunc(func() {})
 			if job.interval > 0 {
 				attemptCtx, attemptCancel = context.WithTimeout(job.ctx, job.interval)
@@ -1070,10 +1079,16 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 			attemptCancel()
 
 			if job.ctx.Err() != nil {
+				if supportsBuffer {
+					replyMu.Unlock()
+				}
 				return
 			}
 			if respData != nil {
 				break
+			}
+			if supportsBuffer {
+				replyMu.Unlock()
 			}
 			if expired {
 				// No new device data at this poll deadline: keep the original URB pending.
@@ -1091,10 +1106,17 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 		}
 		pendingMu.Unlock()
 		if !live {
+			if supportsBuffer {
+				replyMu.Unlock()
+			}
 			return
 		}
 
-		if err := writeRet(job.seq, uint32(len(respData)), respData, true); err != nil {
+		err := writeRet(job.seq, uint32(len(respData)), respData, true)
+		if supportsBuffer {
+			replyMu.Unlock()
+		}
+		if err != nil {
 			if isClientDisconnect(err) {
 				s.logger.Debug("URB completion after disconnect", "seq", job.seq, "error", err)
 			} else {
@@ -1216,7 +1238,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 				go func(job inJob) {
 					defer workerWG.Done()
 					var report [64]byte
-					runIN(job, report[:])
+					runIN(job, report[:], &endpoint.replyMu)
 				}(job)
 			}
 			continue
