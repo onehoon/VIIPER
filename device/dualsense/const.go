@@ -46,6 +46,11 @@ const (
 )
 
 const (
+	ConnectStateUSB      uint8 = 0x08
+	TriggerStatusNeutral uint8 = 0x09
+)
+
+const (
 	ButtonSquare   uint32 = 0x0010
 	ButtonCross    uint32 = 0x0020
 	ButtonCircle   uint32 = 0x0040
